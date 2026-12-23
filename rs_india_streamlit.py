@@ -4,8 +4,9 @@ Volatility-Adjusted Relative Strength Engine (India) – Streamlit App
 Same logic as the original script. No changes to ranking, filters,
 sizing, sector controls, or regime rules.
 
-Extra feature: saves each run's Top-15 so you can review previous
-months' leaders.
+History is stored once per calendar month (month-end oriented).
+Default view shows the latest saved portfolio. Individual months
+can be deleted from the history tab.
 """
 
 import streamlit as st
@@ -269,41 +270,102 @@ def check_regime(closes: dict) -> bool:
 
 
 # ============================================================
-# HISTORY HELPERS (new – does not change strategy logic)
+# HISTORY HELPERS – month-oriented (UI only; no strategy change)
 # ============================================================
+def month_key(dt=None) -> str:
+    """Return YYYY-MM for a date (default: today)."""
+    if dt is None:
+        dt = datetime.now()
+    if isinstance(dt, str):
+        dt = datetime.strptime(dt[:10], "%Y-%m-%d")
+    return dt.strftime("%Y-%m")
+
+
 def save_portfolio_history(portfolio: pd.DataFrame, signal_date: str, regime_ok: bool):
-    """Save current Top-15 so it can be reviewed later."""
+    """Save / overwrite the Top-15 for the calendar month of signal_date."""
     if portfolio.empty:
         return
+    mk = month_key(signal_date)
     record = {
+        "month": mk,
         "signal_date": signal_date,
         "regime_ok": regime_ok,
         "generated_at": datetime.now().isoformat(timespec="seconds"),
         "portfolio": portfolio.to_dict(orient="records")
     }
-    path = HISTORY_DIR / f"portfolio_{signal_date}.json"
+    path = HISTORY_DIR / f"portfolio_{mk}.json"
     with open(path, "w", encoding="utf-8") as f:
         json.dump(record, f, indent=2, default=str)
 
 
-def list_history() -> list:
-    """Return list of saved signal dates (newest first)."""
+def list_history_months() -> list:
+    """Return saved months (YYYY-MM), newest first."""
     files = sorted(HISTORY_DIR.glob("portfolio_*.json"), reverse=True)
-    dates = []
+    months = []
     for f in files:
         try:
-            dates.append(f.stem.replace("portfolio_", ""))
+            key = f.stem.replace("portfolio_", "")
+            # Accept both old daily keys (YYYY-MM-DD) and new month keys (YYYY-MM)
+            if len(key) == 7:          # YYYY-MM
+                months.append(key)
+            elif len(key) == 10:       # YYYY-MM-DD → map to month
+                months.append(key[:7])
         except Exception:
             continue
-    return dates
+    # unique, preserve newest-first order
+    seen = set()
+    ordered = []
+    for m in months:
+        if m not in seen:
+            seen.add(m)
+            ordered.append(m)
+    return ordered
 
 
-def load_history(signal_date: str) -> dict:
-    path = HISTORY_DIR / f"portfolio_{signal_date}.json"
-    if not path.exists():
-        return {}
-    with open(path, "r", encoding="utf-8") as f:
-        return json.load(f)
+def load_history_month(month: str) -> dict:
+    """Load the record for a given YYYY-MM (prefers exact month file)."""
+    path = HISTORY_DIR / f"portfolio_{month}.json"
+    if path.exists():
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+
+    # Fallback: any daily files from that month (legacy)
+    candidates = sorted(HISTORY_DIR.glob(f"portfolio_{month}-*.json"), reverse=True)
+    if candidates:
+        with open(candidates[0], "r", encoding="utf-8") as f:
+            return json.load(f)
+    return {}
+
+
+def delete_history_month(month: str) -> bool:
+    """Delete the month file (and any legacy daily files for that month)."""
+    deleted = False
+    path = HISTORY_DIR / f"portfolio_{month}.json"
+    if path.exists():
+        path.unlink()
+        deleted = True
+    for p in HISTORY_DIR.glob(f"portfolio_{month}-*.json"):
+        p.unlink()
+        deleted = True
+    return deleted
+
+
+def load_latest_into_session():
+    """On app start, load the newest month into session_state so Current tab shows data by default."""
+    if "portfolio" in st.session_state:
+        return
+    months = list_history_months()
+    if not months:
+        return
+    rec = load_history_month(months[0])
+    if not rec or not rec.get("portfolio"):
+        return
+    st.session_state["portfolio"] = pd.DataFrame(rec["portfolio"])
+    st.session_state["ranked"] = pd.DataFrame()  # not stored historically
+    st.session_state["regime_ok"] = bool(rec.get("regime_ok", True))
+    st.session_state["signal_date"] = rec.get("signal_date", months[0])
+    st.session_state["eligible_count"] = len(st.session_state["portfolio"])
+    st.session_state["from_history"] = True
 
 
 # ============================================================
@@ -317,6 +379,9 @@ st.set_page_config(
 
 st.title("Volatility-Adjusted RS Engine – India")
 st.caption("Same ranking / filter / sizing / regime logic as the original script. No strategy changes.")
+
+# Load latest history by default (so Current Portfolio shows data without re-running)
+load_latest_into_session()
 
 # Sidebar
 with st.sidebar:
@@ -337,7 +402,8 @@ with st.sidebar:
     universe_file = st.file_uploader("Nifty 500 CSV (optional override)", type=["csv"])
     st.caption(f"Default file: `{CSV_PATH}`")
 
-    run_btn = st.button("▶ Generate Current Portfolio", type="primary", use_container_width=True)
+    run_btn = st.button("▶ Generate / Refresh Current Portfolio", type="primary", use_container_width=True)
+    st.caption("Runs live data and saves under the current month.")
 
 # Tabs
 tab_live, tab_history, tab_rules = st.tabs(["Current Portfolio", "Previous Months", "Rules"])
@@ -348,7 +414,6 @@ with tab_live:
         with st.spinner("Loading universe and downloading price data..."):
             try:
                 if universe_file is not None:
-                    # Save uploaded file temporarily
                     tmp_path = Path("uploaded_universe.csv")
                     tmp_path.write_bytes(universe_file.getvalue())
                     universe = load_universe(str(tmp_path))
@@ -385,28 +450,44 @@ with tab_live:
             signal_date = datetime.now().strftime("%Y-%m-%d")
             save_portfolio_history(portfolio, signal_date, regime_ok)
 
-            # Store in session for display
             st.session_state["portfolio"] = portfolio
             st.session_state["ranked"] = ranked
             st.session_state["regime_ok"] = regime_ok
             st.session_state["signal_date"] = signal_date
             st.session_state["eligible_count"] = len(eligible)
+            st.session_state["from_history"] = False
+            st.rerun()
 
     if "portfolio" in st.session_state:
         portfolio = st.session_state["portfolio"]
-        ranked = st.session_state["ranked"]
+        ranked = st.session_state.get("ranked", pd.DataFrame())
         regime_ok = st.session_state["regime_ok"]
         signal_date = st.session_state["signal_date"]
         eligible_count = st.session_state.get("eligible_count", 0)
+        from_history = st.session_state.get("from_history", False)
 
         # Regime banner
         if regime_ok:
-            st.success(f"**Regime: PASS** — Nifty is above its {REGIME_SMA_DAYS}-DMA  |  Signal date: {signal_date}")
+            st.success(
+                f"**Regime: PASS** — Nifty is above its {REGIME_SMA_DAYS}-DMA  |  "
+                f"Signal date: {signal_date}"
+                + ("  *(loaded from saved month)*" if from_history else "")
+            )
         else:
-            st.warning(f"**Regime: FAIL** — Nifty is below its {REGIME_SMA_DAYS}-DMA. Consider reduced allocation.  |  Signal date: {signal_date}")
+            st.warning(
+                f"**Regime: FAIL** — Nifty is below its {REGIME_SMA_DAYS}-DMA. "
+                f"Consider reduced allocation.  |  Signal date: {signal_date}"
+                + ("  *(loaded from saved month)*" if from_history else "")
+            )
 
-        st.metric("Eligible after filters", eligible_count)
-        st.metric("Selected (after sector controls)", len(portfolio))
+        st.markdown("### Key Metrics")
+        c1, c2, c3 = st.columns(3)
+        with c1:
+            st.metric("Eligible after filters", eligible_count if not from_history else "—")
+        with c2:
+            st.metric("Selected (after sector controls)", len(portfolio))
+        with c3:
+            st.metric("Month key", month_key(signal_date))
 
         st.subheader("Selected Portfolio (Top 15)")
         if portfolio.empty:
@@ -425,10 +506,9 @@ with tab_live:
             display.index.name = "Rank"
             st.dataframe(display, use_container_width=True)
 
-            total_alloc = portfolio["Allocation"].sum()
+            total_alloc = float(portfolio["Allocation"].sum())
             st.write(f"**Total Allocated:** ₹{total_alloc:,.0f} ({total_alloc / PORTFOLIO_VALUE * 100:.1f}% of portfolio)")
 
-            # Downloads
             csv_bytes = portfolio.to_csv(index=False).encode("utf-8")
             st.download_button(
                 "Download Top-15 CSV",
@@ -437,31 +517,47 @@ with tab_live:
                 mime="text/csv"
             )
 
-        with st.expander("Full Universe Ranking (Eligible + Filtered)"):
-            show = ranked[[
-                "Symbol", "Company", "Sector", "Close", "IR",
-                "Mean_Daily_RS", "RS_StdDev", "Proximity_52W", "ADV_Cr", "Status"
-            ]].copy()
-            show["Proximity_52W"] = (show["Proximity_52W"] * 100).round(1).astype(str) + "%"
-            st.dataframe(show, use_container_width=True, height=400)
+        if isinstance(ranked, pd.DataFrame) and not ranked.empty:
+            with st.expander("Full Universe Ranking (Eligible + Filtered)"):
+                show = ranked[[
+                    "Symbol", "Company", "Sector", "Close", "IR",
+                    "Mean_Daily_RS", "RS_StdDev", "Proximity_52W", "ADV_Cr", "Status"
+                ]].copy()
+                show["Proximity_52W"] = (show["Proximity_52W"] * 100).round(1).astype(str) + "%"
+                st.dataframe(show, use_container_width=True, height=400)
+        elif from_history:
+            st.caption("Full universe ranking is only available after a fresh live run.")
     else:
-        st.info("Click **Generate Current Portfolio** in the sidebar to run the engine.")
+        st.info("No portfolio yet. Click **Generate / Refresh Current Portfolio** in the sidebar.")
 
 # ---------- Previous Months ----------
 with tab_history:
-    st.subheader("Previously Generated Portfolios")
-    st.caption("Each time you run the live engine, the Top-15 is saved locally so you can compare month-to-month leaders.")
+    st.subheader("Month-end Portfolios")
+    st.caption(
+        "One record per calendar month. Generating again in the same month overwrites that month. "
+        "Default Current Portfolio view always shows the latest month."
+    )
 
-    hist_dates = list_history()
-    if not hist_dates:
+    hist_months = list_history_months()
+    if not hist_months:
         st.info("No history yet. Generate a portfolio first.")
     else:
-        selected_date = st.selectbox("Select a past signal date", hist_dates)
-        rec = load_history(selected_date)
+        # Default selectbox to the latest month
+        selected_month = st.selectbox(
+            "Select month",
+            hist_months,
+            index=0,
+            format_func=lambda m: f"{m}  (latest)" if m == hist_months[0] else m
+        )
+
+        rec = load_history_month(selected_month)
         if rec:
-            st.write(f"**Signal date:** {rec.get('signal_date')}  |  "
-                     f"**Regime:** {'PASS' if rec.get('regime_ok') else 'FAIL'}  |  "
-                     f"**Generated at:** {rec.get('generated_at', '—')}")
+            st.write(
+                f"**Month:** {rec.get('month', selected_month)}  |  "
+                f"**Signal date:** {rec.get('signal_date', '—')}  |  "
+                f"**Regime:** {'PASS' if rec.get('regime_ok') else 'FAIL'}  |  "
+                f"**Generated at:** {rec.get('generated_at', '—')}"
+            )
 
             hist_df = pd.DataFrame(rec.get("portfolio", []))
             if not hist_df.empty:
@@ -474,44 +570,77 @@ with tab_history:
                     view["Proximity_52W"] = (view["Proximity_52W"] * 100).round(1).astype(str) + "%"
                 st.dataframe(view, use_container_width=True)
 
-                # Quick comparison helper: show symbols only
                 st.markdown("**Symbols in this portfolio:**")
                 st.code(", ".join(hist_df["Symbol"].astype(str).tolist()))
+
+                # Load this month into Current tab
+                if st.button("Show this month on Current Portfolio tab"):
+                    st.session_state["portfolio"] = hist_df
+                    st.session_state["ranked"] = pd.DataFrame()
+                    st.session_state["regime_ok"] = bool(rec.get("regime_ok", True))
+                    st.session_state["signal_date"] = rec.get("signal_date", selected_month)
+                    st.session_state["eligible_count"] = len(hist_df)
+                    st.session_state["from_history"] = True
+                    st.success("Loaded. Switch to the **Current Portfolio** tab.")
+                    st.rerun()
             else:
                 st.warning("Empty portfolio record.")
 
-        # Optional: side-by-side symbol comparison of two dates
-        if len(hist_dates) >= 2:
+            # Delete this month
+            st.divider()
+            st.markdown("#### Delete month data")
+            confirm = st.checkbox(f"I understand this will permanently delete {selected_month}")
+            if st.button("Delete this month", type="secondary", disabled=not confirm):
+                if delete_history_month(selected_month):
+                    # Clear session if we just deleted the displayed month
+                    if str(st.session_state.get("signal_date", "")).startswith(selected_month):
+                        for k in ["portfolio", "ranked", "regime_ok", "signal_date",
+                                  "eligible_count", "from_history"]:
+                            st.session_state.pop(k, None)
+                    st.success(f"Deleted {selected_month}")
+                    st.rerun()
+                else:
+                    st.error("Nothing found to delete.")
+
+        # Compare two months
+        if len(hist_months) >= 2:
             st.divider()
             st.markdown("**Compare two months (symbols only)**")
             c1, c2 = st.columns(2)
             with c1:
-                d1 = st.selectbox("Date A", hist_dates, key="cmp_a")
+                d1 = st.selectbox("Month A", hist_months, key="cmp_a")
             with c2:
-                d2 = st.selectbox("Date B", hist_dates, index=min(1, len(hist_dates)-1), key="cmp_b")
+                d2 = st.selectbox("Month B", hist_months, index=min(1, len(hist_months) - 1), key="cmp_b")
 
             if d1 and d2 and d1 != d2:
-                a = set(pd.DataFrame(load_history(d1).get("portfolio", []))["Symbol"].tolist()) if load_history(d1) else set()
-                b = set(pd.DataFrame(load_history(d2).get("portfolio", []))["Symbol"].tolist()) if load_history(d2) else set()
+                a_df = pd.DataFrame(load_history_month(d1).get("portfolio", []))
+                b_df = pd.DataFrame(load_history_month(d2).get("portfolio", []))
+                a = set(a_df["Symbol"].tolist()) if not a_df.empty else set()
+                b = set(b_df["Symbol"].tolist()) if not b_df.empty else set()
                 st.write(f"**Only in {d1}:** {', '.join(sorted(a - b)) or '—'}")
                 st.write(f"**Only in {d2}:** {', '.join(sorted(b - a)) or '—'}")
                 st.write(f"**In both:** {', '.join(sorted(a & b)) or '—'}")
 
 # ---------- Rules ----------
 with tab_rules:
-    st.markdown("""
+    st.markdown(f"""
 ### Strategy Rules (unchanged)
 
 | Item | Value |
 |------|--------|
 | Universe | Nifty 500 (local CSV) |
-| Ranking | Annualised Information Ratio vs Nifty 50 (126-day lookback) |
-| Filters | IR ≥ 1.20 · 52W proximity ≥ 75% · Price > 50-DMA · ADV ≥ ₹5 Cr |
-| Sector control | Max 3 names per sector · Max 28% capital per sector |
-| Position sizing | Risk 0.75% of portfolio to a 15% hard stop |
-| Max positions | 15 |
-| Regime filter | Nifty 50 must be above its 200-DMA |
+| Ranking | Annualised Information Ratio vs Nifty 50 ({LOOKBACK_DAYS}-day lookback) |
+| Filters | IR ≥ {MIN_IR} · 52W proximity ≥ {MIN_52W_PROXIMITY*100:.0f}% · Price > {SMA_FILTER_DAYS}-DMA · ADV ≥ ₹{MIN_ADV_CR} Cr |
+| Sector control | Max {MAX_PER_SECTOR} names per sector · Max {MAX_SECTOR_CAPITAL*100:.0f}% capital per sector |
+| Position sizing | Risk {RISK_PER_TRADE*100:.2f}% of portfolio to a {HARD_STOP_PCT*100:.0f}% hard stop |
+| Max positions | {MAX_POSITIONS} |
+| Regime filter | Nifty 50 must be above its {REGIME_SMA_DAYS}-DMA |
 
 No changes were made to the ranking, filter, sizing, or regime logic.
-Previous-month tracking only **saves** the output of each run for later review.
+
+**History behaviour**
+- One saved record per **calendar month** (YYYY-MM)
+- Generating again in the same month overwrites that month
+- Current Portfolio tab defaults to the **latest** saved month
+- Individual months can be deleted from the Previous Months tab
 """)
