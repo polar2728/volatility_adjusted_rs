@@ -1,9 +1,19 @@
 """
-Volatility-Adjusted Relative Strength Engine (India) - Streamlit App v2
+Volatility-Adjusted Relative Strength Engine (India) - Streamlit App v3
 =======================================================================
-Ranking, filters, sizing and regime rules are the same as v1, with the bug fixes
-listed in REVIEW NOTES below.  Added: month-over-month action list, stop-loss
-status of open positions, track record of saved months, data-quality panel.
+v3 = v2 (bug fixes, action list, stop status, track record, data-quality panel) plus the
+settings that held up in the improvement study (rs_backtest.py --study):
+
+  A. Idle cash is parked in a liquid ETF / overnight fund (the app shows how much).
+  D. The tight 15% stop is replaced by a 30% DISASTER stop; position size stays at 6% of the
+     portfolio per name (before: risk 0.90% / 15% stop = 6%, so size is unchanged).
+  B. (optional, sidebar, default OFF) signal = average of the 126-day and 252-day IR.
+  Unchanged: filters, sector caps, Top-15, hard regime switch (Nifty > 200-DMA else cash).
+
+Study evidence (after costs and tax, backtest with survivorship bias - see the Data & Rules tab):
+  India 2010-26: 16.9% -> 21.1% a year with A+D; max drawdown -41.9% -> -35.6%.
+  India 2018-26 and US 2018-26: A and D improved results in every sub-period as well.
+Months saved by v2 keep their original 15% stop in the track record and stop status.
 
 REVIEW NOTES - bugs fixed vs v1
   1. MAX_SECTOR_CAPITAL was never enforced (sector_capital was never updated).
@@ -50,8 +60,12 @@ MIN_IR                = 1.20
 MIN_52W_PROXIMITY     = 0.75
 MIN_ADV_CR            = 5.0                  # Rs crore, 20-day average traded value
 SMA_FILTER_DAYS       = 50
-RISK_PER_TRADE        = 0.0090               # 0.90% of portfolio risked to the stop
-HARD_STOP_PCT         = 0.15
+POSITION_WEIGHT       = 0.06                 # fixed 6% of portfolio per name (v2: 0.90% risk / 15% stop = 6%)
+HARD_STOP_PCT         = 0.30                 # v3 disaster stop (v2 used 15%)
+LEGACY_STOP_PCT       = 0.15                 # stop of months saved by v2 (no 'stop_pct' in the record)
+BLEND_LOOKBACKS       = (126, 252)           # optional signal: average IR over these windows
+CASH_YIELD            = 0.055                # yield assumed on idle cash in the study (liquid ETF / overnight fund)
+LIQUID_ETF            = "LIQUIDBEES"
 MAX_PER_SECTOR        = 3
 MAX_SECTOR_CAPITAL    = 0.28
 REGIME_SMA_DAYS       = 200
@@ -67,7 +81,7 @@ DOWNLOAD_RETRIES      = 2
 CACHE_TTL_SEC         = 1800
 MARKET_FINAL_HHMM     = (15, 45)             # before this (IST) today's bar is treated as unfinished
 IST = ZoneInfo("Asia/Kolkata")
-APP_VERSION           = 2
+APP_VERSION           = 3
 UNKNOWN_SECTORS       = {"", "unknown", "nan", "none", "-"}
 
 try:
@@ -255,7 +269,7 @@ def drop_unfinished_bar(closes: dict, volumes: dict, now=None):
 # ============================================================
 # STRATEGY (same rules as v1)
 # ============================================================
-def compute_metrics(closes: dict, volumes: dict, universe: pd.DataFrame):
+def compute_metrics(closes: dict, volumes: dict, universe: pd.DataFrame, blend: bool = False):
     bench = closes.get(BENCHMARK)
     if bench is None or bench.empty:
         raise ValueError("Benchmark data missing")
@@ -274,7 +288,7 @@ def compute_metrics(closes: dict, volumes: dict, universe: pd.DataFrame):
             continue
 
         common_idx = price.index.intersection(bench.index)
-        if len(common_idx) < LOOKBACK_DAYS + 10:
+        if len(common_idx) < (BLEND_LOOKBACKS[1] if blend else LOOKBACK_DAYS) + 10:
             diag["short"] += 1
             continue
         price, b = price.loc[common_idx], bench.loc[common_idx]
@@ -290,7 +304,18 @@ def compute_metrics(closes: dict, volumes: dict, universe: pd.DataFrame):
         if std_rs == 0 or np.isnan(std_rs):
             diag["flat"] += 1
             continue
-        ir = (mean_rs / std_rs) * np.sqrt(252)
+        ir = ir126 = (mean_rs / std_rs) * np.sqrt(252)
+        ir252 = np.nan
+        if blend:                                              # optional: average of the 126- and 252-day IR
+            if len(stock_ret) < BLEND_LOOKBACKS[1]:
+                diag["short"] += 1
+                continue
+            rs2 = stock_ret.iloc[-BLEND_LOOKBACKS[1]:] - bench_ret.iloc[-BLEND_LOOKBACKS[1]:]
+            if rs2.std() == 0 or np.isnan(rs2.std()):
+                diag["flat"] += 1
+                continue
+            ir252 = (rs2.mean() / rs2.std()) * np.sqrt(252)
+            ir = (ir126 + ir252) / 2
 
         high_52w = price.iloc[-252:].max()
         last = float(price.iloc[-1])
@@ -309,6 +334,7 @@ def compute_metrics(closes: dict, volumes: dict, universe: pd.DataFrame):
         results.append({
             "Symbol": row.Symbol, "Company": row.Company, "Sector": row.Sector,
             "Close": round(last, 2), "IR": round(float(ir), 4),
+            "IR_126": round(float(ir126), 4), "IR_252": (round(float(ir252), 4) if blend else None),
             "Mean_Daily_RS": round(float(mean_rs), 6), "RS_StdDev": round(float(std_rs), 6),
             "Proximity_52W": round(float(prox), 3), "Above_SMA": above_sma,
             "ADV_Cr": round(adv, 2), "Hard_Stop": round(last * (1 - HARD_STOP_PCT), 2),
@@ -325,16 +351,14 @@ def apply_filters(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def size_positions(df: pd.DataFrame, pv: float) -> pd.DataFrame:
-    """Risk RISK_PER_TRADE of portfolio to the hard stop (same formula as v1)."""
+    """Fixed POSITION_WEIGHT of the portfolio per name (6%), capped at 1/MAX_POSITIONS."""
     if df.empty:
         return df
     df = df.copy()
-    risk_amount = pv * RISK_PER_TRADE
+    w = min(POSITION_WEIGHT, 1.0 / MAX_POSITIONS)
     shares = []
     for close in df["Close"]:
-        stop_dist = close * HARD_STOP_PCT
-        qty = int(risk_amount / stop_dist) if stop_dist > 0 else 0
-        qty = min(qty, int((pv / MAX_POSITIONS) / close))
+        qty = int(pv * w / close) if close > 0 else 0
         shares.append(max(qty, 0))
     df["Target_Shares"] = shares
     df["Allocation"] = (df["Target_Shares"] * df["Close"]).round(0)
@@ -466,7 +490,8 @@ def open_positions_from_history(records: list, cash_on_fail: bool) -> dict:
             if s not in pos:
                 pos[s] = {"Symbol": s, "Company": r.get("Company", s), "Sector": r.get("Sector", ""),
                           "Entry_Month": rec["month"], "Entry_Date": str(rec.get("signal_date"))[:10],
-                          "Entry_Close": r.get("Close"), "Shares": int(r.get("Target_Shares", 0))}
+                          "Entry_Close": r.get("Close"), "Shares": int(r.get("Target_Shares", 0)),
+                          "Stop_Pct": float(rec.get("stop_pct", LEGACY_STOP_PCT))}
     return pos
 
 
@@ -485,7 +510,7 @@ def positions_status(pos: dict, closes: dict, as_of) -> pd.DataFrame:
         entry = float(before.iloc[-1]) if len(before) else float(ser.iloc[0])
         path = ser[(ser.index > ed) & (ser.index <= as_of)]
         last = float(path.iloc[-1]) if len(path) else entry
-        level = entry * (1 - HARD_STOP_PCT)
+        level = entry * (1 - p.get("Stop_Pct", HARD_STOP_PCT))
         hit = path[path <= level]
         hit_on = hit.index[0].date().isoformat() if len(hit) else None
         rows.append({**p, "Entry_Adj": entry, "Last": last, "Return": last / entry - 1,
@@ -507,7 +532,7 @@ def build_actions(cur: pd.DataFrame, positions: dict, deployed: bool, stopped: d
                 act, sh, note = "BUY", r.Target_Shares, "new entry"
             rows.append({"Action": act, "Rank": r.Rank, "Symbol": r.Symbol, "Company": r.Company, "Sector": r.Sector,
                          "Shares": int(sh), "Price": r.Close, "Value": float(sh) * r.Close,
-                         "Stop": r.Hard_Stop, "Note": note})
+                         "Stop": getattr(r, "Hard_Stop", np.nan), "Note": note})
     for s, p in positions.items():
         if s in cur_syms:
             continue
@@ -529,7 +554,7 @@ def build_actions(cur: pd.DataFrame, positions: dict, deployed: bool, stopped: d
 # ============================================================
 # TRACK RECORD (saved months, gross of costs and tax)
 # ============================================================
-def evaluate_period(rows: list, start, end, closes: dict, pv: float, stop_on: bool):
+def evaluate_period(rows: list, start, end, closes: dict, pv: float, stop_on: bool, stop_pct: float = HARD_STOP_PCT):
     out, port_ret = [], 0.0
     for r in rows:
         s = closes.get(r["Symbol"] + ".NS")
@@ -539,7 +564,7 @@ def evaluate_period(rows: list, start, end, closes: dict, pv: float, stop_on: bo
             continue
         entry = float(s[s.index <= start].iloc[-1])
         path = s[(s.index > start) & (s.index <= end)]
-        level = entry * (1 - HARD_STOP_PCT)
+        level = entry * (1 - stop_pct)
         hit = path[path <= level]
         if stop_on and len(hit):
             ret, res, ex = float(hit.iloc[0]) / entry - 1, "STOPPED", hit.index[0].date().isoformat()
@@ -566,7 +591,7 @@ def track_record(records: list, closes: dict, cash_on_fail: bool, stop_on: bool,
         pv = float(rec.get("portfolio_value", default_pv))
         deployed = is_deployed(rec, cash_on_fail)
         if deployed and rec.get("portfolio"):
-            pr, det = evaluate_period(rec["portfolio"], start, end, closes, pv, stop_on)
+            pr, det = evaluate_period(rec["portfolio"], start, end, closes, pv, stop_on, float(rec.get("stop_pct", LEGACY_STOP_PCT)))
         else:
             pr, det = 0.0, []
         b0, b1 = bench[bench.index <= start], bench[bench.index <= end]
@@ -593,13 +618,14 @@ def res_from_record(rec: dict) -> dict:
             "regime": rec.get("regime", {}), "signal_date": rec.get("signal_date"),
             "month": rec.get("month"), "pv": float(rec.get("portfolio_value", PORTFOLIO_VALUE_DEFAULT)),
             "eligible_count": rec.get("eligible_count"), "diag": rec.get("diagnostics", {}),
-            "skipped": rec.get("skipped", []), "pos_status": pd.DataFrame(), "from_history": True}
+            "skipped": rec.get("skipped", []), "pos_status": pd.DataFrame(), "from_history": True,
+            "blend": bool(rec.get("blend", False)), "stop_pct": float(rec.get("stop_pct", LEGACY_STOP_PCT))}
 
 
-def run_engine(universe: pd.DataFrame, pv: float, cash_on_fail: bool, status):
+def run_engine(universe: pd.DataFrame, pv: float, cash_on_fail: bool, status, blend: bool = False):
     symbols = tuple(universe["Symbol"].tolist())
     status.write(f"Downloading {len(symbols)} symbols (cached for {CACHE_TTL_SEC // 60} min)...")
-    closes, volumes, missing = fetch_cached(symbols, DATA_PERIOD, LOOKBACK_DAYS + 30)
+    closes, volumes, missing = fetch_cached(symbols, DATA_PERIOD, (BLEND_LOOKBACKS[1] if blend else LOOKBACK_DAYS) + 30)
     if BENCHMARK not in closes:
         raise RuntimeError("Benchmark (^NSEI) data missing - Yahoo may be rate-limiting; try again shortly.")
     closes, volumes, dropped = drop_unfinished_bar(closes, volumes)
@@ -609,7 +635,7 @@ def run_engine(universe: pd.DataFrame, pv: float, cash_on_fail: bool, status):
 
     status.write("Computing information ratios and filters...")
     regime_ok, regime = check_regime(bench)
-    metrics, diag = compute_metrics(closes, volumes, universe)
+    metrics, diag = compute_metrics(closes, volumes, universe, blend)
     if metrics.empty:
         raise RuntimeError("No valid metrics computed (check the universe file and data download).")
     ranked = apply_filters(metrics)
@@ -624,13 +650,14 @@ def run_engine(universe: pd.DataFrame, pv: float, cash_on_fail: bool, status):
     positions = open_positions_from_history([r for r in load_all_records() if r["month"] < month], cash_on_fail)
     pos_status = positions_status(positions, closes, signal_ts)
 
-    rec = {"app_version": APP_VERSION, "month": month, "signal_date": signal_date, "regime_ok": regime_ok,
+    rec = {"app_version": APP_VERSION, "stop_pct": HARD_STOP_PCT, "position_weight": POSITION_WEIGHT, "blend": bool(blend),
+           "month": month, "signal_date": signal_date, "regime_ok": regime_ok,
            "regime": regime, "portfolio_value": pv, "eligible_count": int(len(eligible)),
            "generated_at": datetime.now(IST).isoformat(timespec="seconds"),
            "diagnostics": diag, "skipped": skipped[:40], "portfolio": _records_json(portfolio)}
     outcome = save_history(rec)
     return {"portfolio": portfolio, "ranked": ranked, "regime_ok": regime_ok, "regime": regime,
-            "signal_date": signal_date, "month": month, "pv": pv, "eligible_count": len(eligible),
+            "signal_date": signal_date, "month": month, "pv": pv, "eligible_count": len(eligible), "blend": bool(blend),
             "diag": diag, "skipped": skipped, "pos_status": pos_status, "from_history": False,
             "save_outcome": outcome}
 
@@ -676,6 +703,12 @@ def render_current(cash_on_fail: bool):
     c3.metric("Invested" if deployed else "Target allocation", pct(invested / pv, 1) if deployed else "0% (cash)")
     c4.metric("Month key", res["month"])
 
+    # ---- idle cash (improvement A)
+    idle = pv - (invested if deployed else 0.0)
+    if idle > 0:
+        st.info(f"**Idle cash ≈ {inr(idle)} ({idle / pv * 100:.0f}% of the portfolio).** Park it in a liquid ETF ({LIQUID_ETF}) or an "
+                f"overnight fund and sell it to fund purchases. The study assumed {CASH_YIELD:.1%} a year, taxed at your slab; "
+                f"this was worth roughly 1.3-1.5 points a year of the improvement. Check the ETF's spread and your own slab first.")
     # ---- action list vs previous month
     records = load_all_records()
     positions = open_positions_from_history([r for r in records if r["month"] < res["month"]], cash_on_fail)
@@ -708,7 +741,8 @@ def render_current(cash_on_fail: bool):
             "Return": st.column_config.NumberColumn(format="percent"), "To_Stop": st.column_config.NumberColumn(format="percent")})
         n_hit = int((ps["Status"] == "STOP HIT").sum())
         if n_hit:
-            st.error(f"{n_hit} position(s) closed below the {HARD_STOP_PCT:.0%} stop on a daily close since entry. "
+            st.error(f"{n_hit} position(s) closed below their stop on a daily close since entry "
+                     f"({HARD_STOP_PCT:.0%} for months saved by v3, {LEGACY_STOP_PCT:.0%} for older months). "
                      f"Stops are measured from the first-entry price, on daily closes.")
     elif res.get("from_history") and positions:
         st.caption("Run a live refresh to see stop-loss status of open positions.")
@@ -754,7 +788,7 @@ def render_track(cash_on_fail: bool, pv_default: float):
     months = [r["month"] for r in records]
     if len(months) > 1 and any(pd.Period(a) + 1 != pd.Period(b) for a, b in zip(months, months[1:])):
         st.warning("Some months are missing from history, so some periods span more than one month.")
-    stop_on = st.checkbox(f"Apply the {HARD_STOP_PCT:.0%} stop (exit at the close of the breach day)", value=True, key="trk_stop")
+    stop_on = st.checkbox(f"Apply each month's stop ({HARD_STOP_PCT:.0%} from v3, {LEGACY_STOP_PCT:.0%} for months saved by v2; exit at the close of the breach day)", value=True, key="trk_stop")
     if st.button("Compute track record"):
         first = pd.Timestamp(str(records[0]["signal_date"])[:10])
         yrs = (pd.Timestamp.now() - first).days / 365.25
@@ -848,18 +882,28 @@ def render_rules(pv: float):
     res = st.session_state.get("res") or {}
     diag = res.get("diag") or {}
     st.markdown(f"""
-### Strategy rules (unchanged from v1)
+### Strategy rules (v3)
 | Item | Value |
 |---|---|
 | Universe | Nifty 500 (local CSV) |
-| Ranking | Annualised Information Ratio vs Nifty 50, {LOOKBACK_DAYS}-day lookback |
+| Ranking | Annualised Information Ratio vs Nifty 50, {LOOKBACK_DAYS}-day lookback (optional: average of the {BLEND_LOOKBACKS[0]}- and {BLEND_LOOKBACKS[1]}-day IR) |
 | Filters | IR ≥ {MIN_IR} · 52W proximity ≥ {MIN_52W_PROXIMITY:.0%} · Price > {SMA_FILTER_DAYS}-DMA · 20-day ADV ≥ ₹{MIN_ADV_CR} Cr |
 | Sector control | Max {MAX_PER_SECTOR} names and max {MAX_SECTOR_CAPITAL:.0%} of capital per sector (now actually enforced) |
-| Sizing | Risk {RISK_PER_TRADE:.2%} of portfolio to a {HARD_STOP_PCT:.0%} stop, so about {RISK_PER_TRADE / HARD_STOP_PCT:.0%} per name |
+| Sizing | Fixed {POSITION_WEIGHT:.0%} of the portfolio per name (unchanged from v2, where it came from 0.90% risk / 15% stop) |
+| Stop | {HARD_STOP_PCT:.0%} disaster stop (v2: 15%). A tight stop sold temporary dips in the backtests; position size already caps the loss |
+| Idle cash | Park in a liquid ETF / overnight fund ({LIQUID_ETF}); study assumed {CASH_YIELD:.1%} a year |
 | Regime | Nifty 50 above its {REGIME_SMA_DAYS}-DMA, else cash (switchable in the sidebar) |
 
 The {HARD_STOP_PCT:.0%} stop is **not** placed by this app. It is shown as a level and checked against daily closes
 for open positions, but you need to place the order with your broker (a GTT stop-loss works for delivery positions).
+
+**Why these settings (from the improvement study, after costs and tax, hypothetically liquidated at the end):**
+India 2010-26 16.9% → 21.1% a year with the 30% stop plus cash yield, max drawdown -41.9% → -35.6%; the same two changes also
+helped in India 2018-26 and in the US, in every sub-period. The stop level itself hardly matters (25%, 30%, 35% and no stop were
+within 1 point of each other); dropping the tight 15% stop is what helped.
+
+**Read with care:** the backtest universe contains only today's index members, so absolute returns are inflated, and
+survivorship especially flatters ideas that remove protection. That is why a 30% stop is kept rather than no stop. Past results are not a forecast.
 """)
     st.markdown("### Data quality of the last live run")
     if not diag:
@@ -880,7 +924,7 @@ for open positions, but you need to place the order with your broker (a GTT stop
 def main():
     st.set_page_config(page_title="Volatility-Adjusted RS (India)", page_icon="📈", layout="wide")
     st.title("Volatility-Adjusted RS Engine - India")
-    st.caption("Same ranking, filter, sizing and regime rules as v1, with data-quality fixes. See the Data & Rules tab.")
+    st.caption("v3: 30% disaster stop (was 15%), idle cash in a liquid ETF, optional 12-month signal blend. See the Data & Rules tab.")
 
     if "res" not in st.session_state:                     # latest saved month by default
         months = list_history_months()
@@ -894,10 +938,13 @@ def main():
         pv = st.number_input("Portfolio value (₹)", min_value=100_000, max_value=1_000_000_000,
                              value=PORTFOLIO_VALUE_DEFAULT, step=100_000)
         cash_on_fail = st.checkbox("Go to cash when regime fails (matches backtest)", value=True)
+        blend = st.checkbox("12-month signal blend (126 + 252 day IR) - optional", value=False,
+                            help="Averages the 126- and 252-day information ratio. Helped in the India backtests; neutral on returns in the US test. "
+                                 "Needs about 1 year of history per stock, so a few newer listings drop out.")
         st.markdown("**Strategy parameters (fixed)**")
         st.write(f"- Max positions: {MAX_POSITIONS}\n- IR lookback: {LOOKBACK_DAYS} days, min IR {MIN_IR}\n"
                  f"- 52W proximity ≥ {MIN_52W_PROXIMITY:.0%}, above {SMA_FILTER_DAYS}-DMA\n- Min ADV: ₹{MIN_ADV_CR} Cr\n"
-                 f"- Risk/trade {RISK_PER_TRADE:.2%} to {HARD_STOP_PCT:.0%} stop\n- Max {MAX_PER_SECTOR} per sector, "
+                 f"- {POSITION_WEIGHT:.0%} per name, {HARD_STOP_PCT:.0%} disaster stop\n- Max {MAX_PER_SECTOR} per sector, "
                  f"{MAX_SECTOR_CAPITAL:.0%} capital\n- Regime: Nifty > {REGIME_SMA_DAYS}-DMA")
         st.divider()
         up = st.file_uploader("Nifty 500 CSV (optional override)", type=["csv"])
@@ -916,7 +963,7 @@ def main():
             st.stop()
         try:
             with st.status("Running...", expanded=True) as status:
-                st.session_state["res"] = run_engine(universe, float(pv), cash_on_fail, status)
+                st.session_state["res"] = run_engine(universe, float(pv), cash_on_fail, status, blend)
                 st.session_state.pop("track", None)
                 status.update(label="Done", state="complete", expanded=False)
         except Exception as e:
