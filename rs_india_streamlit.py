@@ -801,8 +801,11 @@ def render_current(cash_on_fail: bool):
             st.dataframe(pd.DataFrame(res["skipped"]), width="stretch", hide_index=True)
     if isinstance(ranked, pd.DataFrame) and not ranked.empty:
         with st.expander("Full universe ranking (eligible + filtered)"):
-            show = ranked[["Symbol", "Company", "Sector", "Close", "IR", "Mean_Daily_RS", "RS_StdDev", "Proximity_52W",
-                           "Above_SMA", "Above_30W", "ADV_Cr", "Status"]]
+            cols_wanted = [
+                "Symbol", "Company", "Sector", "Close", "IR", "Mean_Daily_RS", "RS_StdDev",
+                "Proximity_52W", "Above_SMA", "Above_30W", "ADV_Cr", "Status",
+            ]
+            show = ranked[[c for c in cols_wanted if c in ranked.columns]]
             st.dataframe(show, width="stretch", height=400, hide_index=True)
 
 
